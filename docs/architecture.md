@@ -7,7 +7,7 @@ queue or database.
 flowchart LR
     C[CLI / curl / Python] --> H[HTTP checks]
     H --> T[Chat and topic]
-    T --> S[Telegram sendMessage]
+    T --> S[Telegram sendMessage or sendPhoto]
     S --> P[Optional pin]
     P --> R[JSON response]
     T <--> M[Topic names in memory]

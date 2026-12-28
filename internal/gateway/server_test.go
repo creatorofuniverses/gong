@@ -8,9 +8,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -180,7 +182,7 @@ func TestNotifyJSONRoutesForumTopicAndPinsCategory(t *testing.T) {
 	if sender.icons != 1 || len(sender.creates) != 1 || sender.creates[0].chatID != "-1001" || sender.creates[0].name != "backup" || sender.creates[0].icon.CustomEmojiID == "" {
 		t.Fatalf("create sequence = icons:%d creates:%#v", sender.icons, sender.creates)
 	}
-	if len(sender.sends) != 1 || sender.sends[0] != (telegram.SendRequest{ChatID: "-1001", Text: "<b>done</b>", TopicID: 101, Silent: true, FallbackPlainText: false}) {
+	if len(sender.sends) != 1 || !reflect.DeepEqual(sender.sends[0], telegram.SendRequest{ChatID: "-1001", Text: "<b>done</b>", TopicID: 101, Silent: true, FallbackPlainText: false}) {
 		t.Fatalf("send = %#v", sender.sends)
 	}
 	if len(sender.pins) != 1 || sender.pins[0] != (pinCall{chatID: "-1001", messageID: 81}) {
@@ -203,7 +205,7 @@ func TestNotifyTextRoutesChatTopicAsUnicodeHashtag(t *testing.T) {
 		t.Fatalf("sends = %#v", sender.sends)
 	}
 	want := telegram.SendRequest{ChatID: "42", Text: "готово\n#Ночной_backup", Silent: false, FallbackPlainText: false}
-	if sender.sends[0] != want {
+	if !reflect.DeepEqual(sender.sends[0], want) {
 		t.Fatalf("send = %#v, want %#v", sender.sends[0], want)
 	}
 	got := decodeObject(t, recorder)
@@ -223,7 +225,7 @@ func TestNotifyDefaultsAndForumGeneral(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
 	want := telegram.SendRequest{ChatID: "-1001", Text: "progress", Silent: true, FallbackPlainText: true}
-	if len(sender.sends) != 1 || sender.sends[0] != want {
+	if len(sender.sends) != 1 || !reflect.DeepEqual(sender.sends[0], want) {
 		t.Fatalf("send = %#v, want %#v", sender.sends, want)
 	}
 	got := decodeObject(t, recorder)
@@ -867,4 +869,93 @@ func mapsEqual(left, right map[string]any) bool {
 	leftJSON, _ := json.Marshal(left)
 	rightJSON, _ := json.Marshal(right)
 	return bytes.Equal(leftJSON, rightJSON)
+}
+
+const testPNG = "\x89PNG\r\n\x1a\nrest"
+
+func photoForm(t *testing.T, fields [][2]string) (contentType, body string) {
+	t.Helper()
+	var buffer bytes.Buffer
+	form := multipart.NewWriter(&buffer)
+	for _, field := range fields {
+		create := form.CreateFormField
+		if field[0] == "photo" {
+			create = func(name string) (io.Writer, error) { return form.CreateFormFile(name, "report.png") }
+		}
+		part, err := create(field[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(part, field[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return form.FormDataContentType(), buffer.String()
+}
+
+func TestNotifyFormSendsPhoto(t *testing.T) {
+	transport := &fakeTransport{}
+	server := New(testConfig(), transport, context.Background(), nil)
+	contentType, body := photoForm(t, [][2]string{
+		{"photo", testPNG}, {"message", "Week"}, {"target", "alerts"}, {"topic", "ci runners"},
+		{"level", "error"}, {"category", "result"}, {"fallback_plain_text", "false"},
+	})
+	if got := performRequest(t, server, http.MethodPost, "/notify", contentType, body, nil); got.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", got.Code, got.Body)
+	}
+	if len(transport.sends) != 1 || len(transport.pins) != 1 {
+		t.Fatalf("sends = %d, pins = %d", len(transport.sends), len(transport.pins))
+	}
+	sent := transport.sends[0]
+	if string(sent.Photo) != testPNG || sent.Text != "Week\n#ci_runners" || sent.ChatID != "42" || sent.Silent || sent.FallbackPlainText {
+		t.Fatalf("request = %#v", sent)
+	}
+
+	contentType, body = photoForm(t, [][2]string{{"photo", testPNG}, {"message", "Week"}, {"topic_id", "9"}})
+	if got := performRequest(t, server, http.MethodPost, "/notify", contentType, body, nil); got.Code != http.StatusOK || transport.sends[1].TopicID != 9 {
+		t.Fatalf("status = %d, request = %#v", got.Code, transport.sends)
+	}
+}
+
+func TestNotifyFormValidationRejectsBeforeTelegram(t *testing.T) {
+	photo, message := [2]string{"photo", testPNG}, [2]string{"message", "x"}
+	for name, test := range map[string]struct {
+		fields [][2]string
+		status int
+	}{
+		"no photo":       {[][2]string{message}, 422},
+		"no message":     {[][2]string{photo}, 422},
+		"two photos":     {[][2]string{photo, photo, message}, 422},
+		"two messages":   {[][2]string{photo, message, message}, 422},
+		"not an image":   {[][2]string{{"photo", "<html></html>"}, message}, 422},
+		"empty photo":    {[][2]string{{"photo", ""}, message}, 422},
+		"unknown field":  {[][2]string{photo, message, {"caption", "x"}}, 422},
+		"bad topic id":   {[][2]string{photo, message, {"topic_id", "x"}}, 422},
+		"bad boolean":    {[][2]string{photo, message, {"fallback_plain_text", "yes"}}, 422},
+		"long message":   {[][2]string{photo, {"message", strings.Repeat("x", maximumBodySize+1)}}, 413},
+		"large photo":    {[][2]string{{"photo", testPNG + strings.Repeat("x", maximumPhotoSize)}, message}, 413},
+		"large body":     {[][2]string{{"photo", testPNG + strings.Repeat("x", maximumPhotoSize+maximumBodySize)}, message}, 413},
+		"invalid UTF-8":  {[][2]string{photo, {"message", "\xff"}}, 422},
+		"unknown target": {[][2]string{photo, message, {"target", "nobody"}}, 422},
+	} {
+		t.Run(name, func(t *testing.T) {
+			transport := &fakeTransport{}
+			server := New(testConfig(), transport, context.Background(), nil)
+			contentType, body := photoForm(t, test.fields)
+			got := performRequest(t, server, http.MethodPost, "/notify", contentType, body, nil)
+			if got.Code != test.status || len(transport.sends) != 0 {
+				t.Fatalf("status = %d, want %d, sends = %d: %s", got.Code, test.status, len(transport.sends), got.Body)
+			}
+		})
+	}
+	transport := &fakeTransport{}
+	server := New(testConfig(), transport, context.Background(), nil)
+	for _, contentType := range []string{"multipart/form-data", "multipart/form-data; boundary=x"} {
+		if got := performRequest(t, server, http.MethodPost, "/notify", contentType, "broken", nil); got.Code != 422 || len(transport.sends) != 0 {
+			t.Fatalf("%s: status = %d", contentType, got.Code)
+		}
+	}
 }

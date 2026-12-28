@@ -32,6 +32,19 @@ printf 'First line\nSecond line\n' | \
     --data-binary @- http://localhost:8080/notify
 ```
 
+Send a picture with a caption. The form takes the same fields as JSON, and
+`photo` is required:
+
+```sh
+curl --fail-with-body --silent --show-error \
+  -F photo=@report.png -F 'message=<b>Weekly</b> report' -F topic=reports \
+  http://localhost:8080/notify
+```
+
+The photo is a PNG, JPEG, or WebP file of up to 10 MiB. `message` is the
+caption: Telegram allows 1024 characters there, counting the hashtag that a
+chat target adds for `topic`, and rejects a longer one. The CLI sends text only.
+
 For an authenticated API:
 
 ```sh

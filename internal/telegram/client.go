@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -47,9 +49,11 @@ type Transport interface {
 
 var _ Transport = (*Client)(nil)
 
+// SendRequest is one message. With a Photo, Text is its caption.
 type SendRequest struct {
 	ChatID            string
 	Text              string
+	Photo             []byte
 	TopicID           int64
 	Silent            bool
 	FallbackPlainText bool
@@ -120,8 +124,14 @@ func (c *Client) Send(ctx context.Context, request SendRequest) (SendResult, err
 		ChatID: request.ChatID, Text: request.Text, ParseMode: "HTML",
 		MessageThreadID: request.TopicID, DisableNotification: request.Silent,
 	}
+	send := func(response *sendResponse) error {
+		if len(request.Photo) > 0 {
+			return c.sendPhoto(ctx, request, payload.ParseMode, response)
+		}
+		return c.call(ctx, "sendMessage", payload, response)
+	}
 	var response sendResponse
-	err := c.call(ctx, "sendMessage", payload, &response)
+	err := send(&response)
 	if err == nil {
 		if response.MessageID <= 0 {
 			return SendResult{}, uncertainError("Telegram returned an invalid response after the request was sent")
@@ -135,13 +145,32 @@ func (c *Client) Send(ctx context.Context, request SendRequest) (SendResult, err
 
 	payload.ParseMode = ""
 	response = sendResponse{}
-	if err := c.call(ctx, "sendMessage", payload, &response); err != nil {
+	if err := send(&response); err != nil {
 		return SendResult{}, err
 	}
 	if response.MessageID <= 0 {
 		return SendResult{}, uncertainError("Telegram returned an invalid response after the request was sent")
 	}
 	return SendResult{MessageID: response.MessageID, FallbackUsed: true}, nil
+}
+
+func (c *Client) sendPhoto(ctx context.Context, request SendRequest, parseMode string, result any) error {
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	// Writes to a bytes.Buffer cannot fail.
+	_ = form.WriteField("chat_id", request.ChatID)
+	_ = form.WriteField("caption", request.Text)
+	if parseMode != "" {
+		_ = form.WriteField("parse_mode", parseMode)
+	}
+	if request.TopicID != 0 {
+		_ = form.WriteField("message_thread_id", strconv.FormatInt(request.TopicID, 10))
+	}
+	_ = form.WriteField("disable_notification", strconv.FormatBool(request.Silent))
+	file, _ := form.CreateFormFile("photo", "photo")
+	_, _ = file.Write(request.Photo)
+	_ = form.Close()
+	return c.post(ctx, "sendPhoto", form.FormDataContentType(), body.Bytes(), result)
 }
 
 func (c *Client) CreateTopic(ctx context.Context, chatID, name string, icon Icon) (Topic, error) {
@@ -231,6 +260,10 @@ func (c *Client) call(ctx context.Context, method string, payload, result any) e
 	if err != nil {
 		return &Error{Code: "telegram_request_invalid", Message: "could not encode Telegram request", HTTPStatus: 502}
 	}
+	return c.post(ctx, method, "application/json", body, result)
+}
+
+func (c *Client) post(ctx context.Context, method, contentType string, body []byte, result any) error {
 	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	phase := &requestPhase{}
@@ -254,7 +287,7 @@ func (c *Client) call(ctx context.Context, method string, payload, result any) e
 	// errors that can arrive after a mutation was written. Removing GetBody
 	// keeps the nonempty body while making those operations non-replayable.
 	request.GetBody = nil
-	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Content-Type", contentType)
 
 	response, err := c.http.Do(request)
 	if err != nil {

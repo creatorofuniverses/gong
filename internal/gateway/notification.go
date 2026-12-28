@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,10 +21,15 @@ import (
 	"github.com/creatorofuniverses/gong/internal/topics"
 )
 
-const maximumBodySize = 64 * 1024
+const (
+	maximumBodySize = 64 * 1024
+	// maximumPhotoSize is Telegram's limit for sendPhoto.
+	maximumPhotoSize = 10 * 1024 * 1024
+)
 
 type notification struct {
 	message           string
+	photo             []byte
 	target            string
 	topic             string
 	topicPresent      bool
@@ -82,7 +89,7 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := s.sender.Send(r.Context(), telegram.SendRequest{
-		ChatID: target.ChatID, Text: text, TopicID: topicID,
+		ChatID: target.ChatID, Text: text, Photo: note.photo, TopicID: topicID,
 		Silent: isSilent(note.level, s.cfg.NotifyMinLevel), FallbackPlainText: note.fallbackPlainText,
 	})
 	if err != nil {
@@ -247,11 +254,14 @@ func (s *Server) handleDeleteTopic(w http.ResponseWriter, r *http.Request) {
 
 func parseNotification(w http.ResponseWriter, r *http.Request) (notification, error) {
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" && mediaType != "text/plain" {
-		return notification{}, apiError{status: http.StatusUnsupportedMediaType, code: "unsupported_media_type", message: "use application/json or text/plain"}
+	if err != nil || mediaType != "application/json" && mediaType != "text/plain" && mediaType != "multipart/form-data" {
+		return notification{}, apiError{status: http.StatusUnsupportedMediaType, code: "unsupported_media_type", message: "use application/json, text/plain, or multipart/form-data"}
 	}
 	if charset, present := params["charset"]; present && !strings.EqualFold(charset, "utf-8") {
 		return notification{}, apiError{status: http.StatusUnsupportedMediaType, code: "unsupported_media_type", message: "request body charset must be UTF-8"}
+	}
+	if mediaType == "multipart/form-data" {
+		return parseFormNotification(w, r, params["boundary"])
 	}
 	body, err := readBody(w, r)
 	if err != nil {
@@ -266,12 +276,84 @@ func parseNotification(w http.ResponseWriter, r *http.Request) (notification, er
 	return parseTextNotification(body, r.Header)
 }
 
+var notificationFields = map[string]bool{"message": true, "target": true, "topic": true, "topic_id": true, "level": true, "category": true, "fallback_plain_text": true}
+
 func parseJSONNotification(body []byte) (notification, error) {
-	allowed := map[string]bool{"message": true, "target": true, "topic": true, "topic_id": true, "level": true, "category": true, "fallback_plain_text": true}
-	raw, err := decodeJSONObject(body, allowed)
+	raw, err := decodeJSONObject(body, notificationFields)
 	if err != nil {
 		return notification{}, err
 	}
+	return parseNotificationFields(raw)
+}
+
+// parseFormNotification reads the fields of the JSON form plus one photo.
+func parseFormNotification(w http.ResponseWriter, r *http.Request, boundary string) (notification, error) {
+	if boundary == "" {
+		return notification{}, invalid("multipart boundary is missing")
+	}
+	body, err := readLimitedBody(w, r, maximumPhotoSize+maximumBodySize, "request body exceeds the 10 MiB photo limit")
+	if err != nil {
+		return notification{}, err
+	}
+	var photo []byte
+	textSize := 0
+	raw := map[string]json.RawMessage{}
+	form := multipart.NewReader(bytes.NewReader(body), boundary)
+	for {
+		part, err := form.NextRawPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return notification{}, invalid("request body must be a valid multipart form")
+		}
+		value, err := io.ReadAll(part)
+		if err != nil {
+			return notification{}, invalid("request body must be a valid multipart form")
+		}
+		name := part.FormName()
+		if name == "photo" {
+			if photo != nil {
+				return notification{}, invalid("photo must be provided once")
+			}
+			if len(value) > maximumPhotoSize {
+				return notification{}, apiError{status: http.StatusRequestEntityTooLarge, code: "request_too_large", message: "photo exceeds 10 MiB"}
+			}
+			switch http.DetectContentType(value) {
+			case "image/png", "image/jpeg", "image/webp":
+			default:
+				return notification{}, invalid("photo must be a PNG, JPEG, or WebP image")
+			}
+			photo = value
+			continue
+		}
+		if !notificationFields[name] {
+			return notification{}, invalid("request contains an unknown field")
+		}
+		if _, repeated := raw[name]; repeated {
+			return notification{}, invalid(name + " must be provided once")
+		}
+		if !utf8.Valid(value) {
+			return notification{}, invalid("request fields must be UTF-8")
+		}
+		if textSize += len(value); textSize > maximumBodySize {
+			return notification{}, apiError{status: http.StatusRequestEntityTooLarge, code: "request_too_large", message: "request fields exceed 64 KiB"}
+		}
+		if name == "topic_id" || name == "fallback_plain_text" {
+			raw[name] = value // a number or a boolean, checked below
+		} else {
+			raw[name], _ = json.Marshal(string(value))
+		}
+	}
+	if photo == nil {
+		return notification{}, invalid("photo is required in a multipart form")
+	}
+	note, err := parseNotificationFields(raw)
+	note.photo = photo
+	return note, err
+}
+
+func parseNotificationFields(raw map[string]json.RawMessage) (notification, error) {
 	note := notification{target: "default", level: "info", fallbackPlainText: true}
 	message, present := raw["message"]
 	if !present {
@@ -388,12 +470,16 @@ func parseTextNotification(body []byte, header http.Header) (notification, error
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
-	reader := http.MaxBytesReader(w, r.Body, maximumBodySize)
+	return readLimitedBody(w, r, maximumBodySize, "request body exceeds 64 KiB")
+}
+
+func readLimitedBody(w http.ResponseWriter, r *http.Request, limit int64, tooLargeMessage string) ([]byte, error) {
+	reader := http.MaxBytesReader(w, r.Body, limit)
 	body, err := io.ReadAll(reader)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			return nil, apiError{status: http.StatusRequestEntityTooLarge, code: "request_too_large", message: "request body exceeds 64 KiB"}
+			return nil, apiError{status: http.StatusRequestEntityTooLarge, code: "request_too_large", message: tooLargeMessage}
 		}
 		var netError net.Error
 		if errors.Is(r.Context().Err(), context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || errors.As(err, &netError) && netError.Timeout() {

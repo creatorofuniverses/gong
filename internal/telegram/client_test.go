@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -459,4 +460,49 @@ func newRoundTripClient(t *testing.T, transport http.RoundTripper) *Client {
 		t.Fatal(err)
 	}
 	return client
+}
+
+func TestSendPhotoPostsFormAndFallsBackToPlainCaption(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		if r.URL.Path != "/botsecret/sendPhoto" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Error(err)
+			return
+		}
+		want := map[string][]string{
+			"chat_id": {"-1001"}, "caption": {"<b>week"}, "parse_mode": {"HTML"},
+			"message_thread_id": {"42"}, "disable_notification": {"true"},
+		}
+		if call == 2 {
+			delete(want, "parse_mode")
+		}
+		if fmt.Sprint(r.MultipartForm.Value) != fmt.Sprint(want) {
+			t.Errorf("fields = %v, want %v", r.MultipartForm.Value, want)
+		}
+		file, _, err := r.FormFile("photo")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if data, _ := io.ReadAll(file); string(data) != "picture" {
+			t.Errorf("photo = %q", data)
+		}
+		if call == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":79}}`)
+	}))
+	defer server.Close()
+	got, err := newTestClient(t, server.URL).Send(context.Background(), SendRequest{
+		ChatID: "-1001", Text: "<b>week", Photo: []byte("picture"), TopicID: 42, Silent: true, FallbackPlainText: true,
+	})
+	if err != nil || got != (SendResult{MessageID: 79, FallbackUsed: true}) {
+		t.Fatalf("result = %#v, error = %v", got, err)
+	}
 }
